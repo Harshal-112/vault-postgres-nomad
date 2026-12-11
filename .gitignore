@@ -1,0 +1,8 @@
+.env
+backups/
+*.tfstate
+*.tfstate.*
+vault-data/
+*.vault-token
+*.pem
+*.key

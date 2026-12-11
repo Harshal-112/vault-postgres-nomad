@@ -1,0 +1,57 @@
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: vault-lab-postgres
+    restart: unless-stopped
+
+    environment:
+      POSTGRES_DB: vault_lab
+      POSTGRES_USER: lab_admin
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+
+    ports:
+      - "127.0.0.1:5433:5432"
+
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+    networks:
+      - vault-lab-net
+
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lab_admin -d vault_lab"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  vault:
+    image: hashicorp/vault:2.2.2
+    container_name: vault-learning
+    restart: unless-stopped
+
+    cap_add:
+      - IPC_LOCK
+
+    ports:
+      - "127.0.0.1:8200:8200"
+
+    volumes:
+      - vault_data:/vault/data
+      - ./vault/config:/vault/config:ro
+
+    entrypoint: ["vault"]
+    command: ["server", "-config=/vault/config/vault.hcl"]
+    user: "100:1000"
+
+    networks:
+      - vault-lab-net
+
+volumes:
+  postgres_data:
+    name: vault-postgres-nomad_postgres_data
+  vault_data:
+    name: vault-postgres-nomad_vault_data_recovery
+networks:
+  vault-lab-net:
+    external: true
