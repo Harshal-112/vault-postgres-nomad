@@ -1,8 +1,21 @@
+# Environment and secrets
 .env
-backups/
-*.tfstate
-*.tfstate.*
-vault-data/
+*.env
 *.vault-token
 *.pem
 *.key
+
+# Backups and infrastructure state
+backups/
+*.tfstate
+*.tfstate.*
+
+# Vault local state
+/vault/data/
+/vault/data/**
+/vault-data/
+
+# Runtime files
+/secrets/
+__pycache__/
+*.py[cod]
