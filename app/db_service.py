@@ -1,31 +1,28 @@
 import signal
 import time
-import sys
 import os
 import subprocess
 from pathlib import Path
 
-
 CREDENTIAL_FILE = Path("secrets/db.env")
+RETRY_INTERVAL = 10
+
+running = True
+reload_requested = True
 
 
 def load_credentials():
-    """Load database credentials from the Nomad-rendered environment file."""
+    """Read credentials rendered by Nomad."""
 
     if not CREDENTIAL_FILE.exists():
-        raise FileNotFoundError(
-            f"Credential file not found: {CREDENTIAL_FILE}"
-        )
+        raise FileNotFoundError("Nomad credential file is not available")
 
     credentials = {}
 
     for line in CREDENTIAL_FILE.read_text().splitlines():
         line = line.strip()
 
-        if not line or line.startswith("#"):
-            continue
-
-        if "=" not in line:
+        if not line or line.startswith("#") or "=" not in line:
             continue
 
         key, value = line.split("=", 1)
@@ -41,7 +38,7 @@ def load_credentials():
 
 
 def connect_database(username, password):
-    """Connect to PostgreSQL and execute a test query."""
+    """Verify candidate credentials with a real PostgreSQL query."""
 
     environment = os.environ.copy()
     environment["PGPASSWORD"] = password
@@ -56,13 +53,11 @@ def connect_database(username, password):
         "-w",
         "-t",
         "-A",
-        "-c", "SELECT current_user, current_database();"
+        "-c", "SELECT 1;"
     ]
 
-    print("Connecting to PostgreSQL...")
-
     try:
-        result = subprocess.run(
+        subprocess.run(
             command,
             env=environment,
             capture_output=True,
@@ -71,13 +66,10 @@ def connect_database(username, password):
             check=True
         )
 
-        print("Database connection successful.")
-        print(f"Query result: {result.stdout.strip()}")
         return True
 
-    except subprocess.CalledProcessError as error:
-        print("Database connection failed.")
-        print(f"PostgreSQL error: {error.stderr.strip()}")
+    except subprocess.CalledProcessError:
+        print("Database authentication or query failed.")
         return False
 
     except subprocess.TimeoutExpired:
@@ -87,10 +79,6 @@ def connect_database(username, password):
     except FileNotFoundError:
         print("psql client not found. Install postgresql-client.")
         return False
-
-
-running = True
-reload_requested = False
 
 
 def handle_reload(signum, frame):
@@ -112,33 +100,51 @@ def main():
     signal.signal(signal.SIGTERM, handle_shutdown)
     signal.signal(signal.SIGINT, handle_shutdown)
 
-    username = None
-    password = None
+    active_username = None
+    active_password = None
 
     print(f"Database service starting. PID: {os.getpid()}")
 
     while running:
-        if username is None or reload_requested:
+        if reload_requested:
             try:
-                new_username, new_password = load_credentials()
+                candidate_username, candidate_password = load_credentials()
 
-                if new_username != username or new_password != password:
-                    username = new_username
-                    password = new_password
-
-                    print(f"Loaded database credentials for: {username}")
-                    connect_database(username, password)
-                else:
+                if (
+                    candidate_username == active_username
+                    and candidate_password == active_password
+                ):
                     print("Credentials unchanged.")
+                    reload_requested = False
 
-                reload_requested = False
+                else:
+                    print("Testing candidate database credentials...")
+
+                    if connect_database(candidate_username, candidate_password):
+                        active_username = candidate_username
+                        active_password = candidate_password
+
+                        print("New credentials verified and activated.")
+                        reload_requested = False
+
+                    else:
+                        print(
+                            "Credential reload rejected. "
+                            "Keeping previous credentials and retrying."
+                        )
+                        # Leave reload_requested True so the next loop retries.
 
             except (FileNotFoundError, ValueError) as error:
                 print(f"Credential reload failed: {error}")
+                # Keep reload_requested True to retry.
 
         if running:
-            print("Service heartbeat...")
-            time.sleep(10)
+            if active_username is not None:
+                print("Service heartbeat. Active credentials are loaded.")
+            else:
+                print("Waiting for valid database credentials.")
+
+            time.sleep(RETRY_INTERVAL)
 
     print("Database service stopped gracefully.")
 
