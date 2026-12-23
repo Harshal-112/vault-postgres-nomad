@@ -1,307 +1,430 @@
-# Production Migration Plan
+# Production Migration Plan: Vault Dynamic PostgreSQL Credentials
 
 ## 1. Purpose
 
-This document describes how to move the Vault, PostgreSQL, and
-Nomad dynamic-credential lab into a production environment.
+This document describes a proposed migration from static PostgreSQL credentials to short-lived, dynamically generated credentials issued by HashiCorp Vault.
 
-The lab demonstrates the core credential lifecycle. Production
-adoption requires additional availability, security, networking,
-observability, and operational controls.
+The goal is to reduce the risk associated with long-lived database passwords, automate credential rotation, and ensure that application workloads recover safely when credentials are renewed or revoked.
 
-## 2. Current lab baseline
+This is a production migration proposal based on the Vault, PostgreSQL, and Nomad lab implementation. The production environment must be validated before rollout.
 
-The lab currently demonstrates:
+## 2. Current Problem
 
-- Vault PostgreSQL database secrets engine.
-- Dynamic read-only and read-write database roles.
-- Nomad workload identity using JWT authentication.
-- Vault JWT authentication and policy-based authorization.
-- Nomad template delivery of database credentials.
-- Renewable Vault credential leases.
-- Application-side credential verification and health checks.
-- Credential revocation.
-- Automatic Nomad task restart and template re-rendering.
-- Recovery of the same allocation following a revoked credential.
+Applications commonly use static database usernames and passwords stored in environment files, configuration files, or deployment secrets.
 
-The current environment uses a Nomad development agent, local
-Docker containers, WSL networking, Shamir unsealing, and a
-`raw_exec` application task.
+This creates several risks:
 
-These are lab choices, not production recommendations.
+- Credentials may remain valid for months or years.
+- A leaked password can provide prolonged database access.
+- Manual password rotation requires coordination between application and database teams.
+- Applications may continue using old credentials after a password change.
+- Static credentials are harder to audit and revoke consistently.
 
-## 3. Target production architecture
+## 3. Proposed Architecture
 
-The intended production flow is:
+The proposed architecture uses Vault to generate temporary PostgreSQL credentials for each application workload.
 
-1. A Nomad workload starts with a workload identity.
-2. Nomad provides a signed JWT to the workload's Vault integration.
-3. Vault validates the JWT using a trusted Nomad JWKS endpoint.
-4. Vault authorizes the workload using a narrowly scoped role
-   and policy.
-5. Vault's database secrets engine creates a temporary PostgreSQL
-   login.
-6. Nomad renders the credentials into the task's protected
-   secrets directory.
-7. The application verifies the credentials before activation.
-8. Vault renews renewable leases according to policy.
-9. On revocation or persistent database failure, the application
-   exits and Nomad restarts or reschedules the workload.
-10. The replacement task receives newly rendered credentials.
+### Authentication and credential flow
 
-## 4. Nomad production changes
+1. Nomad starts an application allocation.
+2. The workload receives a Nomad workload identity token.
+3. Nomad uses the workload identity to authenticate with Vault.
+4. Vault validates the token and maps it to an authorized Vault role.
+5. The application requests credentials from the Vault PostgreSQL database secrets engine.
+6. Vault creates a temporary PostgreSQL role with the required permissions.
+7. Nomad renders the credentials into a protected file accessible to the application.
+8. The application connects to PostgreSQL using the temporary credentials.
+9. Vault renews the lease when supported and appropriate, or the application obtains replacement credentials before expiry.
+10. When the lease is revoked or expires, Vault executes the configured database revocation statements.
 
-Replace development mode with a production Nomad deployment.
+### Components
 
-Required work:
+| Component | Responsibility |
+|---|---|
+| Nomad | Runs application workloads and provides workload identity |
+| Vault | Authenticates workloads and generates dynamic credentials |
+| PostgreSQL | Stores application data and enforces database permissions |
+| Nomad template | Renders credentials into a protected file |
+| Application | Loads credentials, manages database connections, and handles rotation |
 
-- Deploy a supported Nomad server cluster with quorum.
-- Configure persistent server state and backups.
-- Configure production ACLs and least-privilege tokens.
-- Enable TLS for Nomad API, RPC, and gossip communications.
-- Restrict the HTTP API to trusted networks.
-- Use stable client node identities.
-- Configure appropriate service restart and rescheduling policies.
-- Monitor allocation health and repeated task failures.
-- Use controlled deployment strategies and rollback procedures.
+## 4. Nomad Job Specification Changes
 
-Do not expose Nomad HTTP endpoints publicly.
+The application job specification must be updated to use Vault workload identity instead of static database credentials.
 
-## 5. Vault production changes
+### Required changes
 
-Deploy Vault in a highly available configuration.
+- Configure the job with the appropriate Vault role.
+- Remove static database passwords from job environment variables.
+- Use a Vault template to retrieve dynamic database credentials.
+- Store rendered credentials in a file with restrictive permissions.
+- Configure template changes to notify the application.
+- Configure task recovery so that a failed application can restart and receive newly rendered credentials.
 
-Required work:
+### Illustrative Nomad configuration
 
-- Use an appropriate HA storage backend, such as integrated
-  Raft storage with a supported topology.
-- Configure automated unsealing using an approved KMS or HSM.
-- Enable and enforce TLS.
-- Restrict administrative access.
-- Use separate authentication roles and policies for each workload.
-- Keep root-token use limited to initial administration and
-  emergency recovery.
-- Configure audit logging and protect audit log storage.
-- Back up and regularly test Vault recovery procedures.
-- Monitor seal state, storage health, token usage, and lease errors.
+The following is a conceptual example. The exact syntax and supported options must be checked against the deployed Nomad version.
 
-The Nomad JWT authentication configuration must use a stable,
-trusted JWKS endpoint and validated issuer and audience claims.
+```hcl
+vault {
+  role = "service-postgres"
+}
 
-The lab's WSL address must not be reused as a production endpoint.
+template {
+  destination = "secrets/db.env"
+  perms       = "0600"
 
-## 6. PostgreSQL production changes
+  change_mode   = "signal"
+  change_signal = "SIGHUP"
 
-Use a production PostgreSQL service with network and storage
-availability appropriate to the application.
+  data = <<-TEMPLATE
+    {{ with secret "database/creds/service-readonly" }}
+    DB_USERNAME={{ .Data.username }}
+    DB_PASSWORD={{ .Data.password }}
+    {{ end }}
+  TEMPLATE
+}
 
-Required work:
+restart {
+  attempts         = 2
+  interval         = "30m"
+  delay            = "10s"
+  mode             = "fail"
+  render_templates = true
+}
+```
 
-- Enable TLS and verify the PostgreSQL server certificate.
-- Restrict database network access to authorized workloads.
-- Use dedicated Vault database administration credentials.
-- Limit the Vault database manager's privileges to the operations
-  required for dynamic user creation, grants, revocation, and cleanup.
-- Keep application database permissions least-privileged.
-- Separate read-only and read-write roles.
-- Review schema and sequence permissions.
-- Monitor connection counts, authentication failures, and
-  expired or orphaned roles.
-- Define database backup and recovery objectives.
+The Vault role must only permit the workload identity associated with the intended application to access the required database credential path.
 
-Use verified TLS settings in the Vault database connection
-configuration. Do not use the lab's `sslmode=disable` setting
-in production.
+The application must not receive broad Vault administrative permissions.
 
-## 7. Application changes
+### Security requirements
 
-The current lab uses `raw_exec`, the host PostgreSQL client,
-and a local host path.
+- Do not store static database passwords in the job specification.
+- Do not commit rendered credential files to Git.
+- Restrict credential file permissions.
+- Avoid logging usernames and passwords together with sensitive connection details.
+- Use separate Vault roles for applications requiring different database permissions.
+- Use TLS for Vault and PostgreSQL connections in production.
+- Prefer workload identity over long-lived Vault tokens.
 
-For production:
+## 5. Database Connection Pool Configuration
 
-- Package the application as a versioned, immutable container.
-- Run it as a non-root user.
-- Use a supported PostgreSQL client library or a deliberately
-  managed database client.
-- Keep credentials out of image layers and environment logs.
-- Read the Nomad-rendered credential file using restricted
-  filesystem permissions.
-- Verify candidate credentials before replacing active ones.
-- Handle SIGHUP and graceful termination correctly.
-- Use bounded connection and query timeouts.
-- Apply retry limits and backoff to avoid rapid failure loops.
-- Emit structured logs without passwords or tokens.
-- Expose application health and readiness metrics.
+Credential TTL and database connection lifetime must be configured together.
 
-The current Python implementation uses the `psql` executable.
-The container dependency list and database client implementation
-should be aligned during production packaging.
+A credential lease expiring does not automatically close database connections that were already authenticated.
 
-## 8. Credential lifecycle and policy
+If an application keeps connections open indefinitely, it may continue using connections established with credentials that are no longer valid for new authentication.
 
-Define a credential policy for each workload.
+### Example configuration
 
-Decisions required:
+The following values are illustrative and must be adjusted according to application traffic and operational requirements.
 
-- Default lease TTL.
-- Maximum lease TTL.
-- Renewal behavior.
-- Credential rotation expectations.
-- Revocation behavior.
-- Database account naming and cleanup.
-- Maximum concurrent database connections.
-- Emergency revocation procedures.
+| Setting | Example value |
+|---|---:|
+| Vault credential TTL | 60 minutes |
+| Connection pool maximum lifetime | 45 minutes |
+| Safety margin | 15 minutes |
+| Connection validation timeout | 5 seconds |
+| Database connection timeout | 5 seconds |
 
-Use separate Vault policies and database roles for read-only and
-read-write workloads.
+The connection pool maximum lifetime must be shorter than the credential TTL.
 
-Workloads should never receive broader access than their actual
-database requirements.
+For example, if Vault issues credentials with a TTL of 60 minutes, connections should have a maximum lifetime of 45 minutes.
 
-## 9. Network and secret delivery
+This provides time for connections to be retired and recreated before the credential lease expires.
 
-Production networking must allow only required communication:
+### Application connection pool requirements
 
-- Nomad clients to Nomad servers.
-- Nomad workload identity integration to Vault.
-- Vault to the Nomad JWKS endpoint.
-- Vault to PostgreSQL.
-- Authorized application workloads to PostgreSQL.
-- Monitoring and audit systems to their required endpoints.
+The application should:
 
-Do not depend on ephemeral workstation or container IP addresses.
+1. Read the newly rendered credentials.
+2. Validate the new credentials by establishing a database connection.
+3. Create or reconfigure the connection pool using the new credentials.
+4. Stop assigning new work to the old connection pool.
+5. Allow existing transactions to finish within a defined timeout.
+6. Close old connections and retire the old pool.
+7. Use the new pool for subsequent database operations.
 
-Use stable service discovery, certificates, and controlled
-network routes.
+The application should also configure idle connection limits and connection validation.
 
-Ensure rendered secret files are accessible only to the intended
-task identity. Prevent secrets from entering logs, diagnostics,
-support bundles, or container images.
+Connection lifetime should include some random variation where supported. This helps prevent all connections from expiring simultaneously and creating a sudden load spike on PostgreSQL.
 
-## 10. Deployment strategy
+The exact configuration depends on the database driver and connection pool library. A setting called `maxLifetime` is not universally available or implemented identically across libraries.
 
-A proposed rollout sequence:
+## 6. Credential Rotation and Reload Strategy
 
-### Phase 1: Platform readiness
+Credential rotation must not interrupt normal application operations unnecessarily.
 
-- Deploy production Nomad and Vault.
-- Configure TLS, ACLs, audit devices, storage, and backup.
-- Configure JWT authentication.
-- Validate network reachability.
+The recommended approach is to validate replacement credentials before activating them.
 
-### Phase 2: Database integration
+### Rotation procedure
 
-- Configure the Vault PostgreSQL secrets engine.
-- Create a dedicated database manager account.
-- Create narrowly scoped dynamic database roles.
-- Validate issuance, renewal, revocation, and role cleanup.
+1. Vault issues replacement credentials.
+2. Nomad renders the updated credentials into the protected file.
+3. Nomad sends the configured signal to the application.
+4. The application detects the reload request.
+5. The application reads the new credentials.
+6. The application tests the new credentials against PostgreSQL.
+7. If validation succeeds, the application activates the new credentials.
+8. The application retires connections created with the previous credentials.
+9. If validation fails, the application retains its last working configuration temporarily and reports the failure.
 
-### Phase 3: Workload integration
+The application should never replace working credentials with unverified credentials.
 
-- Package the application.
+### Failure handling
+
+If the active database credentials are revoked and database authentication or queries fail repeatedly:
+
+- The application should record the failure.
+- It should use a bounded retry strategy.
+- It should avoid an infinite loop with invalid credentials.
+- If recovery through credential reload is unsuccessful, the application should exit with a non-zero status.
+- Nomad should restart the task and re-render the required templates.
+- The application should validate the newly rendered credentials before serving requests again.
+
+The restart policy must be configured carefully to avoid continuous restart loops when Vault or PostgreSQL is unavailable.
+
+## 7. Risks and Mitigations
+
+### 7.1 Existing connections after credential expiry
+
+**Risk:**
+
+Expiring a PostgreSQL password does not necessarily terminate sessions that were authenticated earlier.
+
+An application may continue using an existing connection even after the associated Vault credential lease has expired.
+
+**Mitigation:**
+
+- Configure connection pool maximum lifetime below the credential TTL.
+- Retire old connections before the lease expires.
+- Drain active transactions safely.
+- Monitor connection age.
+- Test credential expiry while the application is under load.
+
+If immediate session termination is required, explicitly identify and terminate the affected PostgreSQL sessions through an approved administrative process.
+
+### 7.2 Revocation does not guarantee immediate session termination
+
+**Risk:**
+
+Revoking a dynamic database role prevents future authentication according to the configured database operations, but existing sessions may remain active.
+
+Database role dependencies or active connections may also affect role deletion.
+
+**Mitigation:**
+
+- Verify the Vault revocation statements.
+- Test revocation against active sessions.
+- Monitor `pg_stat_activity`.
+- Define whether existing sessions must be terminated immediately or may drain.
+- Ensure revocation procedures handle role dependencies safely.
+
+### 7.3 Vault outage
+
+**Risk:**
+
+If Vault becomes unavailable, workloads may be unable to obtain replacement credentials.
+
+**Mitigation:**
+
+- Deploy Vault with production-grade availability and storage.
+- Monitor Vault health and authentication failures.
+- Configure appropriate retry and backoff behavior.
+- Keep connection lifetimes and credential TTLs aligned.
+- Define an incident procedure for Vault outages.
+
+### 7.4 PostgreSQL outage
+
+**Risk:**
+
+The application may be unable to validate newly issued credentials while PostgreSQL is unavailable.
+
+**Mitigation:**
+
+- Use bounded retries with backoff.
+- Avoid activating credentials that have not been validated.
+- Configure Nomad restart limits.
+- Monitor database availability separately from application health.
+
+### 7.5 Connection pool exhaustion
+
+**Risk:**
+
+If all connections are retired simultaneously, the application may create a large number of new connections at once.
+
+**Mitigation:**
+
+- Use connection lifetime jitter where supported.
+- Configure maximum pool size.
+- Use gradual connection replacement.
+- Monitor active and idle database connections.
+
+### 7.6 Secret exposure
+
+**Risk:**
+
+Credentials may leak through logs, environment inspection, debugging output, or incorrectly permissioned files.
+
+**Mitigation:**
+
+- Use restrictive file permissions.
+- Do not log credential values.
+- Avoid including secrets in error messages.
+- Restrict access to Nomad allocation directories.
+- Use TLS for network communication.
+- Rotate credentials immediately if exposure is suspected.
+
+### 7.7 Incorrect Vault permissions
+
+**Risk:**
+
+An application may receive more database privileges than required.
+
+**Mitigation:**
+
+- Use separate Vault database roles for read-only and read-write workloads.
+- Grant only the required PostgreSQL permissions.
+- Bind Vault roles to specific workload identities.
+- Test both permitted and denied database operations.
+
+## 8. Production Rollout Plan
+
+The migration should be performed gradually rather than changing every application at once.
+
+### Phase 1: Preparation
+
+- Identify applications using static PostgreSQL credentials.
+- Record their database permissions and connection pool settings.
+- Identify application owners and operational dependencies.
+- Define credential TTL and rotation requirements.
+- Create the required Vault database roles and policies.
+
+### Phase 2: Integration
+
 - Configure Nomad workload identity.
-- Configure Vault policies and template delivery.
-- Deploy a non-critical canary workload.
-- Validate database access and credential reload.
+- Configure Vault authentication and role bindings.
+- Configure the PostgreSQL database secrets engine.
+- Update the Nomad job specification.
+- Remove static credentials from the application configuration.
+- Implement application credential reload and connection pool rotation.
 
-### Phase 4: Failure testing
+### Phase 3: Testing
 
-Test the following in a non-production environment:
+Test the following scenarios in a non-production environment:
 
-- Vault temporarily unavailable.
-- PostgreSQL temporarily unavailable.
-- Credential expiry.
-- Explicit lease revocation.
-- Application task restart.
-- Allocation rescheduling.
-- Nomad client restart.
-- Vault failover.
-- Database failover.
-- Recovery after network interruption.
+- Initial credential issuance.
+- Successful database authentication.
+- Read-only and read-write permission enforcement.
+- Credential renewal.
+- Credential rotation without restarting the task.
+- Credential revocation.
+- Existing connections after credential expiry.
+- Application recovery after invalid credentials.
+- Vault unavailability.
+- PostgreSQL unavailability.
+- Application restart and recovery.
 
-Confirm that failures do not create uncontrolled restart loops
-or expose stale credentials.
+### Phase 4: Gradual Deployment
 
-### Phase 5: Gradual rollout
-
-- Enable dynamic credentials for a small workload group.
-- Observe lease renewals and database connections.
-- Expand gradually after operational sign-off.
+- Start with one low-risk application.
+- Monitor authentication failures and connection pool behavior.
+- Verify that old credentials are no longer being used.
+- Expand migration to additional services after successful validation.
 - Keep a rollback procedure available throughout the rollout.
 
-## 11. Rollback strategy
+### Phase 5: Completion
 
-A rollback must not depend on silently restoring long-lived
-credentials as the permanent solution.
+- Remove obsolete static credentials.
+- Update operational documentation.
+- Confirm monitoring and alerting.
+- Review Vault policies and PostgreSQL privileges.
+- Obtain application owner approval.
 
-Before migration:
+## 9. Monitoring and Observability
 
-- Preserve the existing application's deployment definition.
-- Document current database permissions and connection settings.
-- Establish a tested emergency access process.
-- Define how existing and newly generated database roles
-  will be revoked or cleaned up.
+The following metrics and events should be monitored:
 
-If the dynamic credential path fails:
+| Area | What to monitor |
+|---|---|
+| Vault | Authentication failures, lease issuance, renewal and revocation |
+| Nomad | Allocation restarts, task failures and template rendering |
+| PostgreSQL | Authentication failures, active sessions and connection count |
+| Application | Database health, credential reload failures and pool replacement |
+| Security | Unexpected access attempts and secret exposure indicators |
 
-1. Stop further workload rollout.
-2. Inspect Vault, Nomad, network, and PostgreSQL health.
-3. Identify whether failure is authentication, authorization,
-   rendering, connectivity, or database permission related.
-4. Restore the previous workload deployment if necessary.
-5. Use an approved emergency credential process only for
-   controlled continuity.
-6. Rotate and revoke any temporary emergency credentials
-   after recovery.
-7. Record the incident and corrective actions.
+Alerts should be configured for:
 
-## 12. Monitoring and operational acceptance
+- Repeated Vault authentication failures.
+- Credential renewal or issuance failures.
+- Repeated database authentication failures.
+- Unexpected application restarts.
+- Connection pool exhaustion.
+- Database connections remaining open beyond the intended lifetime.
 
-Production monitoring should include:
+Logs should contain enough information to diagnose failures without exposing passwords or tokens.
 
-- Vault seal and cluster health.
-- Vault database plugin health.
-- JWT authentication failures.
-- Lease renewal and revocation errors.
-- Credential issuance rate.
-- Nomad task restart and reschedule counts.
-- Application database health.
-- PostgreSQL authentication failures.
-- Database connection saturation.
-- Audit log delivery and storage health.
+## 10. Rollback Plan
 
-Production acceptance requires:
+If the migration causes application instability:
 
-- Successful workload identity validation.
-- Least-privilege database permissions.
-- Successful dynamic credential issuance.
-- Successful lease renewal.
-- Successful explicit revocation.
-- Automatic recovery without manual credential replacement.
-- Tested failover and rollback.
-- Verified backup restoration.
-- Security and operational review.
+1. Stop further migration rollout.
+2. Identify whether the issue is related to Vault, Nomad, PostgreSQL, or application connection handling.
+3. Restore the last known working application deployment if necessary.
+4. Use an approved emergency credential procedure only if required.
+5. Restrict and audit any temporary static credential usage.
+6. Resolve the underlying issue before attempting the migration again.
+7. Rotate and remove temporary credentials after recovery.
 
-## 13. Lab-to-production gaps
+Rollback credentials must be stored securely and must not be committed to source control.
 
-| Area | Lab implementation | Production requirement |
-|---|---|---|
-| Nomad | Development agent | HA cluster |
-| Vault | Local Raft and Shamir unseal | HA, automated unseal |
-| Transport | Local HTTP | TLS and certificate validation |
-| Workload execution | `raw_exec` | Immutable container workload |
-| Networking | WSL and Docker network | Stable segmented network |
-| ACL | Development bootstrap | Managed least-privilege identities |
-| Monitoring | CLI logs and manual checks | Central monitoring and alerting |
-| Recovery | Demonstrated task restart | Failure-tested operational procedure |
-| Backups | Local lab storage | Protected, tested backup and restore |
+## 11. Acceptance Criteria
 
-## 14. Conclusion
+The migration is considered successful when:
 
-The lab establishes a working pattern for issuing temporary
-PostgreSQL credentials to Nomad workloads through Vault.
+- Applications authenticate to Vault using workload identity.
+- Static database passwords are removed from application job specifications.
+- Vault issues short-lived PostgreSQL credentials.
+- Database permissions follow the principle of least privilege.
+- Credential updates are validated before activation.
+- The application reloads credentials without unnecessary task restarts.
+- Connection pools retire connections before credential expiry.
+- Revoked credentials cannot authenticate new database sessions.
+- Existing session behavior after revocation is understood and tested.
+- Nomad can recover workloads after credential failures.
+- Monitoring and operational documentation are available.
 
-Production adoption should proceed only after the platform,
-security, availability, monitoring, and recovery requirements
-described in this plan are implemented and tested.
+## 12. Lab Validation vs Production Requirements
+
+The lab implementation demonstrated:
+
+- Nomad workload identity authentication with Vault.
+- Dynamic PostgreSQL credential generation.
+- Separate read-only and read-write database access.
+- Protected credential rendering through Nomad templates.
+- Application credential reload using SIGHUP.
+- Credential revocation failure detection.
+- Application exit after repeated database failures.
+- Nomad task recovery and successful activation of newly rendered credentials.
+
+The production items in this document are design recommendations, not claims of completed production deployment.
+
+Production adoption still requires environment-specific validation of:
+
+- Vault high availability and storage.
+- TLS and certificate management.
+- PostgreSQL connection termination behavior.
+- Application-specific connection pool configuration.
+- Credential rotation under production traffic.
+- Monitoring, alerting, and incident response.
+- Backup and rollback procedures.
+
+## 13. Conclusion
+
+Vault dynamic database credentials reduce the risks associated with long-lived PostgreSQL passwords by providing short-lived credentials tied to workload identity.
+
+However, issuing temporary credentials alone is not sufficient. Applications must also manage credential reloads, connection pool lifetimes, active sessions, and failure recovery correctly.
+
+The recommended approach combines Vault dynamic credentials, Nomad workload identity, protected template rendering, connection pool rotation, and monitored workload recovery.
+
+A gradual rollout with explicit testing and rollback procedures will reduce the operational risks of migrating production services.
