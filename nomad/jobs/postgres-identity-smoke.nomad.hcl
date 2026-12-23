@@ -7,7 +7,7 @@ job "postgres-identity-smoke" {
       driver = "raw_exec"
 
       vault {
-        role = "nomad-postgres"
+        role = "nomad-postgres-smoke"
       }
 
       config {

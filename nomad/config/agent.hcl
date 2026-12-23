@@ -1,5 +1,5 @@
 addresses {
-  http = "127.0.0.1 172.21.0.1"
+  http = "0.0.0.0"
   rpc  = "127.0.0.1"
   serf = "127.0.0.1"
 }
@@ -13,4 +13,8 @@ vault {
     aud = ["vault.io"]
     ttl = "1h"
   }
+}
+
+acl {
+  enabled = true
 }

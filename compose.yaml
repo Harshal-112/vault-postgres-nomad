@@ -11,7 +11,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
 
     ports:
-      - "127.0.0.1:5433:5432"
+      - "127.0.0.1:5434:5432"
 
     volumes:
       - postgres_data:/var/lib/postgresql/data
@@ -37,7 +37,7 @@ services:
       - "127.0.0.1:8200:8200"
 
     volumes:
-      - vault_data:/vault/data
+      - ./vault/data:/vault/data
       - ./vault/config:/vault/config:ro
 
     entrypoint: ["vault"]
@@ -50,8 +50,6 @@ services:
 volumes:
   postgres_data:
     name: vault-postgres-nomad_postgres_data
-  vault_data:
-    name: vault-postgres-nomad_vault_data_recovery
 networks:
   vault-lab-net:
     external: true

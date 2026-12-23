@@ -4,6 +4,14 @@ job "postgres-write-app" {
   type        = "service"
 
   group "database-service" {
+    restart {
+      attempts         = 2
+      interval         = "30m"
+      delay            = "10s"
+      mode             = "fail"
+      render_templates = true
+    }
+
     task "python-service" {
       driver = "raw_exec"
 
